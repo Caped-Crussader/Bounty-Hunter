@@ -1,0 +1,13 @@
+services:
+  exoml:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: exoplanet-ml-legacy:0.1
+    working_dir: /workspace
+    command: bash
+    tty: true
+    stdin_open: true
+    volumes:
+      - /mnt/f/Code/exoplanets/exoplanet-ml/exoplanet-ml:/workspace
+      - /mnt/f/code/exoplanets/exoplanet-ml/exoplanet-ml/astronet/kepler:/workspace/kepler
