@@ -42,7 +42,7 @@ RUN python3 -m pip install --no-cache-dir pydl==0.7.0
 
 # Install Python dependencies (TensorFlow 1.x era)
 RUN python3 -m pip install --no-cache-dir \
-      pip==20.3.4 setuptools==44.1.1 wheel==0.36.2 ipython
+      pip==20.3.4 setuptools==44.1.1 wheel==0.36.2 ipython seaborn scikit-learn>=1.3.0
 RUN python3 -m pip install --no-cache-dir \
       pillow==8.4.0 scipy==1.2.3 matplotlib==3.0.3 pandas==1.1.5 pytest==5.4.3
 RUN python3 -m pip install --no-cache-dir \
