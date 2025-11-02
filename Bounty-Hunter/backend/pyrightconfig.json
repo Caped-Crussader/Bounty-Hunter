@@ -1,0 +1,12 @@
+{
+  "include": ["**/*"],
+  "exclude": ["**/node_modules","**/__pycache__"],
+  "reportMissingImports": false,
+  "venvPath": "./",
+  "executionEnvironments": [
+    {
+      "root": "./",
+      "extraPaths": ["./exoplanet-ml"]
+    }
+  ]
+}
