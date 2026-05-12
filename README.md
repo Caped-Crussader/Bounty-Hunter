@@ -5,7 +5,7 @@
 Bounty Hunter is an end-to-end ML application that classifies Kepler light curve data to identify potential exoplanet candidates. It wraps a retrained [AstroNet](https://github.com/google-research/exoplanet-ml) CNN model in a FastAPI service, pairs it with a React frontend, and ships everything in Docker.
 
 
-<img width="854" height="480" alt="c_b_h" src="https://github.com/user-attachments/assets/93016439-3608-4bcd-a2a5-f3616a819f11" />
+<img width="854" height="480" alt="cchb" src="https://github.com/user-attachments/assets/b5d3fc99-7213-4946-824a-0f0acb7712ab" />
 
 
 ---
