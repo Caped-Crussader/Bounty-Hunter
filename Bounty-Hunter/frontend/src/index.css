@@ -1,0 +1,69 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* Definition of the design system. All colors, gradients, fonts, etc should be defined here. 
+All colors MUST be HSL.
+*/
+
+@layer base {
+  :root {
+    /* Deep space theme - cosmic navy to purple gradients */
+    --background: 230 35% 7%;
+    --foreground: 210 40% 98%;
+
+    --card: 230 30% 10%;
+    --card-foreground: 210 40% 98%;
+
+    --popover: 230 35% 12%;
+    --popover-foreground: 210 40% 98%;
+
+    /* Bright cyan accent like distant stars */
+    --primary: 190 95% 55%;
+    --primary-foreground: 230 35% 7%;
+
+    /* Purple cosmic secondary */
+    --secondary: 270 60% 35%;
+    --secondary-foreground: 210 40% 98%;
+
+    --muted: 230 25% 18%;
+    --muted-foreground: 215 20% 65%;
+
+    /* Stellar accent */
+    --accent: 190 90% 50%;
+    --accent-foreground: 230 35% 7%;
+
+    /* Plot marks: a darker step of the cyan that stays readable on cards */
+    --chart: 190 95% 40%;
+
+    --destructive: 0 85% 60%;
+    --destructive-foreground: 210 40% 98%;
+
+    --border: 230 25% 20%;
+    --input: 230 25% 15%;
+    --ring: 190 95% 55%;
+
+    --radius: 0.5rem;
+
+    /* Cosmic gradients and effects */
+    --gradient-cosmic: linear-gradient(135deg, hsl(230 35% 7%), hsl(270 40% 15%));
+    --gradient-stellar: linear-gradient(135deg, hsl(190 95% 55%), hsl(270 60% 45%));
+    --glow-cyan: 0 0 20px hsl(190 95% 55% / 0.5);
+    --glow-purple: 0 0 30px hsl(270 60% 45% / 0.4);
+    
+    /* Animation */
+    --transition-smooth: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+  }
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+
+  body {
+    @apply bg-background text-foreground;
+    background: linear-gradient(135deg, hsl(230 35% 7%), hsl(270 40% 15%));
+    min-height: 100vh;
+  }
+}

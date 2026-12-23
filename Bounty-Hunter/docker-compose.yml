@@ -1,16 +1,13 @@
-version: '3.8'
-
 services:
   backend:
-    build:
-      context: ./backend
-      dockerfile: Dockerfile
+    build: ./backend
     ports:
-      - "8000:8080" # expose backend on host:8000 -> container:8080 (uvicorn)
+      - "8000:8080"
     env_file:
-      - ./backend/.env
-    volumes:
-      - ./backend:/app:ro
+      - path: ./backend/.env
+        required: false
+    environment:
+      MODEL_SERVICE_URL: http://model:8500
     depends_on:
       - model
 
@@ -19,26 +16,17 @@ services:
       context: ./backend
       dockerfile: model_service/Dockerfile
     environment:
-      - MODEL_DIR=/app/checkpoints
-      - MODEL_NAME=AstroCNNModel
-      - USE_DUMMY_MODEL=${USE_DUMMY_MODEL:-true}
-    volumes:
-      - ./backend/exoplanet-ml/:/app/exoplanet-ml/:ro
-      - ./checkpoints/:/app/checkpoints/:ro
+      USE_DUMMY_MODEL: ${USE_DUMMY_MODEL:-false}
     ports:
       - "8500:8500"
 
   frontend:
     build:
       context: ./frontend
-      dockerfile: Dockerfile
+      args:
+        # The browser calls this address, so it cannot be a Compose service name.
+        VITE_API_URL: ${VITE_API_URL:-http://localhost:8000}
     ports:
       - "3000:80"
-    environment:
-      - VITE_API_URL=http://backend:8080
     depends_on:
       - backend
-
-networks:
-  default:
-    driver: bridge
