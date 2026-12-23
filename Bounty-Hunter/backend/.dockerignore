@@ -1,5 +1,9 @@
-# .dockerignore
+.env*
+.venv
 venv
-__pycache__
-.env
+**/__pycache__
 .pytest_cache
+.vscode
+backups
+checkpoints
+tests

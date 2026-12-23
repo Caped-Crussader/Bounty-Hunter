@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """
-Simple TCP forwarder: listens on IPv4 localhost:54321 and forwards to remote IPv6:5432.
+Simple TCP forwarder: listens on IPv4 port 54321 and forwards to a remote IPv6 host.
 Usage:
-  python tools/tcp_proxy.py --remote-host "[2406:da1a:6b0:f61e:3183:4e4e:1c0a:630d]" --remote-port 5432 --local-port 54321
+  python tools/tcp_proxy.py --remote-host 2001:db8::1 --remote-port 5432 --local-port 54321
+
+It listens on all interfaces, so other machines on your network can reach it too.
 
 Keep it running while containers need DB access.
 """
@@ -54,7 +56,7 @@ def run_proxy(local_port, remote_host, remote_port):
     # Bind to all interfaces so Docker containers can reach the proxy via the host
     server.bind(('0.0.0.0', local_port))
     server.listen(5)
-    print(f'Proxy listening on 127.0.0.1:{local_port} -> [{remote_host}]:{remote_port}')
+    print(f'Proxy listening on 0.0.0.0:{local_port} -> [{remote_host}]:{remote_port}')
     try:
         while True:
             client_sock, addr = server.accept()

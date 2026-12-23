@@ -29,9 +29,11 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY exoplanet-ml/ /app/exoplanet-ml/
 
 ENV PYTHONPATH="/app/exoplanet-ml:${PYTHONPATH:-}"
+# Show startup messages in the logs right away.
+ENV PYTHONUNBUFFERED=1
 
-COPY model_service/app.py ./app.py
+COPY model_service/app.py model_service/fits_preprocessing.py ./
 
 EXPOSE 8500
 
-CMD ["gunicorn", "-b", "0.0.0.0:8500", "app:app", "--workers", "1"]
+CMD ["gunicorn", "-b", "0.0.0.0:8500", "app:app", "--workers", "1", "--timeout", "120"]

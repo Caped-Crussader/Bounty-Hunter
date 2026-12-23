@@ -1,395 +1,432 @@
+"""Exoplanet Prediction API.
+
+Classifies Kepler threshold crossing events (TCEs) as CANDIDATE or FALSE POSITIVE.
+Tabular features are scored by the scikit-learn model in model.pkl; light curves
+are scored by the TensorFlow model service at MODEL_SERVICE_URL.
+"""
+import csv
+import io
+import json
+import logging
+import math
 import os
 import pickle
-import psycopg2
-import psycopg2.pool # Import the connection pool
-import json # Import json for serialization
+import threading
+from contextlib import asynccontextmanager, contextmanager
+from pathlib import Path
+from typing import Any, Literal
+
 import numpy as np
+import psycopg2
+import psycopg2.pool
 import requests
-from fastapi import FastAPI, BackgroundTasks, HTTPException
-from fastapi import File, UploadFile, Form, Request
-from pydantic import BaseModel
-from typing import List
+from dotenv import load_dotenv
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
-from dotenv import load_dotenv
+from pydantic import BaseModel
+from sklearn.dummy import DummyClassifier
 
-# Load environment variables
 load_dotenv()
 
-# --- 1. Initialize FastAPI App and CORS ---
-app = FastAPI(title="Exoplanet Prediction API", version="1.0")
+logger = logging.getLogger("uvicorn.error")
+
+MODEL_PATH = Path(__file__).with_name("model.pkl")
+MODEL_SERVICE_TIMEOUT_SECONDS = 120
+POOL_SIZE = 10
+ID_COLUMNS = {"kepid", "kepler_id"}
+
+ModelType = Literal["cnn", "fc"]
+
+
+# --- Model ----------------------------------------------------------------------
+
+def placeholder_model() -> DummyClassifier:
+    """A stand-in that ignores its input, so the API can run without a trained model."""
+    return DummyClassifier(strategy="constant", constant=1).fit(np.zeros((2, 10)), [0, 1])
+
+
+def load_model(path: Path = MODEL_PATH):
+    try:
+        with open(path, "rb") as f:
+            loaded = pickle.load(f)
+        logger.info("Loaded model from %s", path)
+    except Exception as e:
+        logger.warning("Could not load %s (%s)", path, e)
+        loaded = placeholder_model()
+    if is_placeholder(loaded):
+        logger.warning(
+            "model.pkl is a placeholder, so /predict and CSV predictions are not real. "
+            "Light-curve predictions use the model service and are not affected."
+        )
+    return loaded
+
+
+def is_placeholder(candidate) -> bool:
+    return isinstance(candidate, DummyClassifier)
+
+
+model = load_model()
+
+
+def classification(label: int) -> str:
+    return "CANDIDATE" if label == 1 else "FALSE POSITIVE"
+
+
+def classify(rows: list[list[float]]) -> list[tuple[int, float | None]]:
+    """Return (label, confidence in that label) for each row of features."""
+    x = np.array(rows, dtype=float)
+    try:
+        labels = [int(label) for label in model.predict(x)]
+        if not hasattr(model, "predict_proba"):
+            return [(label, None) for label in labels]
+        confidences = np.max(model.predict_proba(x), axis=1)
+    except ValueError as e:
+        # scikit-learn raises ValueError for a wrong feature count or invalid values.
+        raise HTTPException(status_code=400, detail=f"The model rejected the features: {e}")
+    return [(label, float(confidence)) for label, confidence in zip(labels, confidences)]
+
+
+# --- TensorFlow model service ---------------------------------------------------
+
+def classify_with_model_service(path: str, **request) -> tuple[int, float, dict]:
+    """POST to the model service. Return (label, confidence in that label, response body)."""
+    url = os.getenv("MODEL_SERVICE_URL", "").strip().rstrip("/").removesuffix("/predict")
+    if not url:
+        raise HTTPException(
+            status_code=503,
+            detail="The TensorFlow model service is not configured. Set MODEL_SERVICE_URL.",
+        )
+    try:
+        response = requests.post(url + path, timeout=MODEL_SERVICE_TIMEOUT_SECONDS, **request)
+        body = response.json()
+        if not isinstance(body, dict):
+            raise ValueError("the response is not a JSON object")
+        if response.ok:
+            score = float(body["score"])  # probability that the TCE is a planet candidate
+            if not math.isfinite(score):
+                raise ValueError(f"invalid score {score}")
+    except (requests.RequestException, KeyError, TypeError, ValueError) as e:
+        logger.error("Model service request failed: %r", e)
+        raise HTTPException(status_code=502, detail="The model service did not return a score.")
+    if not response.ok:
+        raise HTTPException(
+            status_code=response.status_code if response.status_code in (400, 503) else 502,
+            detail=f"Model service error: {body.get('error')}",
+        )
+    label = 1 if score > 0.5 else 0
+    return label, score if label == 1 else 1 - score, body
+
+
+# --- Database -------------------------------------------------------------------
+
+pool = None
+pool_slots = threading.BoundedSemaphore(POOL_SIZE)
+
+
+def create_pool():
+    """Connect to PostgreSQL. The API still serves predictions if this fails."""
+    database_url = os.getenv("DATABASE_URL")
+    if not database_url:
+        logger.info("DATABASE_URL is not set; predictions will not be saved.")
+        return None
+    try:
+        # Background tasks and sync endpoints run in worker threads, so the pool
+        # must be the thread-safe variant.
+        return psycopg2.pool.ThreadedConnectionPool(
+            1, POOL_SIZE, database_url, connect_timeout=5
+        )
+    except psycopg2.Error as e:
+        logger.error("Could not connect to the database; predictions will not be saved: %s", e)
+        return None
+
+
+@contextmanager
+def db_connection():
+    """Borrow a connection, waiting for a free one.
+
+    psycopg2's pool raises an error instead of waiting when every connection is in use.
+    """
+    with pool_slots:
+        conn = pool.getconn()
+        try:
+            yield conn
+        finally:
+            pool.putconn(conn)
+
+
+def save_predictions(records: list[tuple[Any, str, float | None]]) -> None:
+    """Insert (features, prediction, confidence) records."""
+    if pool is None:
+        return
+    try:
+        with db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.executemany(
+                    """
+                    INSERT INTO predictions (input_features, prediction, confidence_score)
+                    VALUES (%s, %s, %s)
+                    """,
+                    [(json.dumps(features), label, score) for features, label, score in records],
+                )
+            conn.commit()
+    except Exception:
+        logger.exception("Could not save predictions")
+
+
+# --- CSV parsing ----------------------------------------------------------------
+
+def is_number(cell: str) -> bool:
+    try:
+        float(cell)
+        return True
+    except ValueError:
+        return False
+
+
+def parse_feature_csv(text: str) -> tuple[list[str], list[list[float]]]:
+    """Parse an uploaded CSV into (Kepler IDs, feature rows).
+
+    A header row is optional. With a header, a `kepid` or `kepler_id` column is used
+    as the row's ID and every other column is a feature. Blank lines and lines
+    starting with `#` (as in NASA Exoplanet Archive exports) are skipped.
+    """
+    lines = [line.strip() for line in text.lstrip("\ufeff").splitlines()]
+    lines = [line for line in lines if line and not line.startswith("#")]
+    table = [next(csv.reader([line])) if "," in line else line.split() for line in lines]
+
+    header = None
+    if table and not all(is_number(cell) for cell in table[0]):
+        header = [cell.strip() for cell in table.pop(0)]
+    if not table:
+        raise ValueError("The CSV has no data rows.")
+
+    width = len(header or table[0])
+    id_index = next(
+        (i for i, name in enumerate(header or []) if name.lower() in ID_COLUMNS), None
+    )
+    if width == (0 if id_index is None else 1):
+        raise ValueError("The CSV has no feature columns.")
+
+    ids, rows = [], []
+    for number, cells in enumerate(table, start=1):
+        if len(cells) != width:
+            raise ValueError(f"Data row {number} has {len(cells)} columns, expected {width}.")
+        ids.append("unknown" if id_index is None else cells[id_index].strip())
+        features = []
+        for i, cell in enumerate(cells):
+            if i == id_index:
+                continue
+            if not is_number(cell) or not math.isfinite(float(cell)):
+                column = header[i] if header else i + 1
+                raise ValueError(
+                    f"Data row {number}, column {column}: {cell!r} is not a finite number."
+                )
+            features.append(float(cell))
+        rows.append(features)
+    return ids, rows
+
+
+# --- Application ----------------------------------------------------------------
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global pool
+    pool = create_pool()
+    yield
+    if pool is not None:
+        pool.closeall()
+        pool = None
+
+
+app = FastAPI(title="Exoplanet Prediction API", version="1.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=[o.strip() for o in os.getenv("CORS_ORIGINS", "*").split(",") if o.strip()],
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-@app.on_event("startup")
-def _log_routes_startup():
-    try:
-        routes = [r.path for r in app.routes]
-        print("INFO: Registered API routes:", routes)
-    except Exception as e:
-        print("ERROR: Could not list routes:", e)
 
-# --- 2. Load the Model ---
-model_path = os.path.join(os.path.dirname(__file__), "model.pkl")
-
-# Safe model loading: if model.pkl is missing or fails to unpickle,
-# fall back to a tiny DummyClassifier exposing predict and predict_proba.
-try:
-    with open(model_path, "rb") as f:
-        model = pickle.load(f)
-    print(f"INFO: Loaded model from {model_path}")
-except Exception as e:
-    print(f"WARNING: Could not load model.pkl ({e}); using fallback dummy model.")
-    try:
-        # Lazy import — reduce startup cost when real model is present
-        from sklearn.dummy import DummyClassifier
-        dummy = DummyClassifier(strategy="most_frequent")
-        # train a minimal model so predict/predict_proba are available
-        X_fake = np.zeros((2, 10), dtype=np.float32)
-        y_fake = [0, 1]
-        dummy.fit(X_fake, y_fake)
-        model = dummy
-    except Exception as e2:
-        # As a last resort, create a very small shim object
-        class _ShimModel:
-            def predict(self, x):
-                import numpy as _np
-                x = _np.asarray(x)
-                # return zeros for safety
-                return _np.zeros((x.shape[0],), dtype=int)
-            def predict_proba(self, x):
-                import numpy as _np
-                x = _np.asarray(x)
-                probs = _np.zeros((x.shape[0], 2), dtype=float)
-                probs[:, 0] = 1.0
-                return probs
-        model = _ShimModel()
-
-# --- 3. Database Connection Pool (IMPROVED) ---
-try:
-    # Create a connection pool only if DATABASE_URL is provided
-    database_url = os.getenv("DATABASE_URL")
-    if database_url:
-        pool = psycopg2.pool.SimpleConnectionPool(
-            minconn=1,
-            maxconn=10,  # Set min/max connections
-            dsn=database_url
-        )
-        print("INFO:     Database connection pool created successfully.")
-    else:
-        pool = None
-        print("INFO:     No DATABASE_URL provided — skipping DB pool creation.")
-except Exception as e:
-    print(f"Error creating database connection pool: {e}")
-    pool = None
-
-# --- 4. Background Task for Saving Predictions (IMPROVED) ---
-def save_prediction_to_db(input_features: list, prediction: str, confidence: float):
-    """Saves a prediction record using a connection from the pool."""
-    if not pool:
-        print("Error: Database pool is not available.")
-        return
-        
-    conn = None
-    try:
-        # Get a connection from the pool
-        conn = pool.getconn()
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                INSERT INTO predictions (input_features, prediction, confidence_score)
-                VALUES (%s, %s, %s)
-                """,
-                # IMPROVEMENT: Use json.dumps for robust list storage
-                (json.dumps(input_features), prediction, confidence)
-            )
-            conn.commit()
-            print("INFO:     Prediction saved to database successfully.")
-    except Exception as e:
-        print(f"Error saving to database: {e}")
-    finally:
-        if conn:
-            # Return the connection to the pool instead of closing it
-            pool.putconn(conn)
-
-# --- 5. Define Input Schema ---
 class PredictionInput(BaseModel):
-    features: List[float]
+    features: list[float]
 
-# --- 6. API Endpoints ---
+
+class LightCurveInput(PredictionInput):
+    """`features` is the 2001-bin global view; AstroNet also needs the 201-bin local view."""
+
+    local_view: list[float] | None = None
+
+
+class PredictionExport(BaseModel):
+    predictions: list[dict[str, Any]]
+
+
+# Endpoints that do blocking work are plain functions, so FastAPI runs them in a
+# thread pool instead of stalling the event loop.
+
 @app.get("/")
 def read_root():
     return {"status": "ok", "message": "Exoplanet Prediction API is running."}
 
-@app.post('/api/predict')
-async def api_predict(
-    request: Request,
-    model_type: str = Form('cnn'),
-    csv_file: UploadFile | None = File(None),
-    period: float | None = Form(None),
-    t0: float | None = Form(None),
-    duration: float | None = Form(None),
-    threshold_low: float | None = Form(None),
-    threshold_high: float | None = Form(None),
-    background_tasks: BackgroundTasks = None,
-):
-    """Endpoint to match frontend `runPrediction` — accepts multipart form data and returns a structured response.
 
-    Supports two modes:
-    - FITS upload: `fits_files` form files + `period`, `t0`, `duration` form fields. Uses repository preprocessing to build model features.
-    - CSV fallback: upload a small CSV or provide numeric list in CSV first line; falls back to a dummy features vector.
-    """
-    try:
-        # Parse uploaded FITS files from form data (robust to single/multiple files)
-        form = await request.form()
-        # form.getlist isn't available on starlette's form MultiDict; collect all values named 'fits_files'
-        fits_files = [v for k, v in form.multi_items() if k == 'fits_files'] if hasattr(form, 'multi_items') else []
-
-        # If FITS files are provided, try to preprocess them into model features
-        if fits_files:
-            try:
-                from preprocess_adapter import fits_files_to_features, PreprocessUnavailable
-                if period is None or t0 is None or duration is None:
-                    raise HTTPException(status_code=400, detail="When uploading FITS files you must provide 'period', 't0', and 'duration' form fields.")
-                features_dict = fits_files_to_features(fits_files, period, t0, duration)
-                # If a model service URL is configured, forward the processed features to it
-                model_service_url = os.getenv('MODEL_SERVICE_URL')
-                if model_service_url:
-                    # Prepare JSON payload with numeric lists (no batch dim at top-level)
-                    payload = {"features": {}}
-                    for k, v in features_dict.items():
-                        try:
-                            # v may be shaped (1, N) or similar — convert to 1D list
-                            arr = np.asarray(v)
-                            if arr.ndim >= 2 and arr.shape[0] == 1:
-                                arr = arr[0]
-                            payload["features"][k] = arr.tolist()
-                        except Exception:
-                            # fallback: try to coerce to list
-                            payload["features"][k] = list(v)
-                    try:
-                        resp = requests.post(model_service_url, json=payload, timeout=30)
-                        resp.raise_for_status()
-                        j = resp.json()
-                        # model service returns {'score': ...} or similar
-                        score = j.get('score') if isinstance(j, dict) else None
-                        pred_label = 1 if score and float(score) > 0.5 else 0
-                        prediction_input = None
-                    except Exception as e:
-                        # If forwarding fails, fall back to local model prediction using global_view if available
-                        prediction_input = None
-                        try:
-                            if 'global_view' in features_dict:
-                                prediction_input = np.asarray(features_dict['global_view']).astype(np.float32)
-                            else:
-                                first_key = next(iter(features_dict))
-                                prediction_input = np.asarray(features_dict[first_key]).astype(np.float32)
-                        except Exception:
-                            raise HTTPException(status_code=502, detail=f"Failed to call model service and fallback prediction input unavailable: {e}")
-                else:
-                    # pick one of the available feature arrays for prediction (use global_view if present)
-                    if 'global_view' in features_dict:
-                        prediction_input = np.asarray(features_dict['global_view']).astype(np.float32)
-                    else:
-                        # fallback to first available
-                        first_key = next(iter(features_dict))
-                        prediction_input = np.asarray(features_dict[first_key]).astype(np.float32)
-            except PreprocessUnavailable as e:
-                raise HTTPException(status_code=503, detail=str(e))
-            except HTTPException:
-                raise
-            except Exception as e:
-                raise HTTPException(status_code=400, detail=f"Failed to preprocess FITS files: {e}")
-        else:
-            # Fallback: use CSV or a simple numeric parse as before
-            features = [0.0] * 10
-            if csv_file is not None:
-                content = await csv_file.read()
-                # naive parse: look for numbers in the first line
-                try:
-                    first_line = content.decode('utf-8', errors='ignore').splitlines()[0]
-                    nums = [float(s) for s in first_line.replace(',', ' ').split() if any(ch.isdigit() for ch in s)]
-                    if nums:
-                        features = nums[:10] if len(nums) >= 10 else nums + [0.0] * (10 - len(nums))
-                except Exception:
-                    pass
-
-            prediction_input = np.array(features).reshape(1, -1)
-
-        # Run prediction
-        if hasattr(model, 'predict'):
-            pred_label = int(model.predict(prediction_input)[0])
-        else:
-            pred_label = 0
-        score = 0.99
-        if hasattr(model, 'predict_proba'):
-            try:
-                score = float(np.max(model.predict_proba(prediction_input)))
-            except Exception:
-                score = 0.99
-
-        prediction_string = 'CANDIDATE' if pred_label == 1 else 'FALSE POSITIVE'
-
-        # Background save (optional)
+@app.get("/health")
+def health():
+    """Report whether the app, database and model are usable."""
+    db_status = "unavailable"
+    if pool is not None:
         try:
-            if background_tasks:
-                background_tasks.add_task(save_prediction_to_db, prediction_input.tolist(), prediction_string, score)
+            with db_connection() as conn, conn.cursor() as cur:
+                cur.execute("SELECT 1")
+            db_status = "ok"
         except Exception:
-            pass
-
-        # Build a response shaped like PredictionResponse
-        resp = {
-            'predictions': [
-                {
-                    'kepid': 'unknown',
-                    'prediction': pred_label,
-                    'classification': prediction_string,
-                }
-            ],
-            'metrics': {
-                'accuracy': 1.0,
-                'precision': 1.0,
-                'recall': 1.0,
-                'f1_score': 1.0,
-                'auc': score,
-                'specificity': 1.0,
-            },
-            'visualizations': {
-                'global_view': '',
-                'local_view': '',
-                'distribution': '',
-            }
-        }
-
-        return resp
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+            logger.exception("Database health check failed")
+            db_status = "error"
+    return {"status": "ok", "db": db_status, "is_placeholder": is_placeholder(model)}
 
 
-@app.post('/api/download-csv')
-async def api_download_csv(predictions: dict):
-    """Return a CSV bytes payload from posted predictions — frontend expects a blob."""
-    import io, csv
-    out = io.StringIO()
-    writer = csv.writer(out)
-    writer.writerow(['kepid', 'prediction', 'classification'])
-    for p in predictions.get('predictions', []) if isinstance(predictions, dict) else predictions:
-        writer.writerow([p.get('kepid', ''), p.get('prediction', ''), p.get('classification', '')])
-    return out.getvalue()
-
-
-@app.get('/api/model-info/{modelType}')
-def api_model_info(modelType: str):
-    """Return lightweight model metadata for the frontend."""
+@app.post("/predict")
+def predict(data: PredictionInput, background_tasks: BackgroundTasks):
+    """Classify one row of tabular features."""
+    if not data.features:
+        raise HTTPException(status_code=400, detail="Features list cannot be empty.")
+    [(label, confidence)] = classify([data.features])
+    prediction = classification(label)
+    background_tasks.add_task(save_predictions, [(data.features, prediction, confidence)])
     return {
-        'model': modelType,
-        'input_shape': [10],
-        'classes': ['FALSE POSITIVE', 'CANDIDATE'],
-        'notes': 'This is the backend model loaded from model.pkl'
+        "prediction": prediction,
+        "confidence_score": confidence,
+        "is_placeholder": is_placeholder(model),
     }
 
-@app.post('/predict')
-async def predict(data: PredictionInput, background_tasks: BackgroundTasks):
-    if len(data.features) == 0:
+
+@app.post("/predict_tf")
+def predict_tf(data: LightCurveInput, background_tasks: BackgroundTasks):
+    """Classify one preprocessed light curve with the TensorFlow model service."""
+    if not data.features:
         raise HTTPException(status_code=400, detail="Features list cannot be empty.")
-        
-    prediction_input = np.array(data.features).reshape(1, -1)
-    
-    # --- Prediction Logic (remains the same) ---
-    prediction_label = int(model.predict(prediction_input)[0])
-    
-    score = 0.99
-    if hasattr(model, "predict_proba"):
-        confidence_score_array = model.predict_proba(prediction_input)
-        score = float(np.max(confidence_score_array))
+    views = {"global_view": [data.features]}
+    if data.local_view:
+        views["local_view"] = [data.local_view]
+    label, confidence, body = classify_with_model_service("/predict", json={"features": views})
+    prediction = classification(label)
+    background_tasks.add_task(save_predictions, [(data.features, prediction, confidence)])
+    return {
+        "prediction": prediction,
+        "confidence_score": confidence,
+        "is_placeholder": bool(body.get("is_placeholder")),
+    }
 
-    prediction_string = "CANDIDATE" if prediction_label == 1 else "FALSE POSITIVE"
 
-    # --- Add task to background (remains the same) ---
+@app.post("/api/predict")
+def api_predict(
+    background_tasks: BackgroundTasks,
+    model_type: ModelType = Form("cnn"),
+    csv_file: UploadFile | None = File(None),
+    fits_files: list[UploadFile] = File([]),
+    period: float | None = Form(None, gt=0),
+    t0: float | None = Form(None),
+    duration: float | None = Form(None, gt=0),
+):
+    """Classify every row of a CSV file, or one TCE from its Kepler FITS files.
+
+    FITS uploads also need the model service and `period`, `t0` and `duration`, all in
+    days. The Kepler catalogue lists durations in hours, so divide those by 24.
+    `model_type` is accepted for the frontend; one model currently serves both types.
+    """
+    views = {}
+    if fits_files:
+        if period is None or t0 is None or duration is None:
+            raise HTTPException(
+                status_code=400,
+                detail="FITS uploads need the 'period', 't0' and 'duration' form fields.",
+            )
+        if duration >= period:
+            raise HTTPException(
+                status_code=400,
+                detail="'duration' must be shorter than 'period'. Both are in days; "
+                "the Kepler catalogue lists durations in hours, so divide those by 24.",
+            )
+        transit = {"period": period, "t0": t0, "duration": duration}
+        label, confidence, body = classify_with_model_service(
+            "/predict_fits",
+            data=transit,
+            files=[("fits_files", (upload.filename, upload.file)) for upload in fits_files],
+        )
+        inputs = [{"fits_files": [upload.filename for upload in fits_files], **transit}]
+        ids, results = ["unknown"], [(label, confidence)]
+        views, placeholder = body.get("views") or {}, bool(body.get("is_placeholder"))
+    elif csv_file is not None:
+        text = csv_file.file.read().decode("utf-8", errors="replace")
+        try:
+            ids, inputs = parse_feature_csv(text)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        results = classify(inputs)
+        placeholder = is_placeholder(model)
+    else:
+        raise HTTPException(status_code=400, detail="Upload a CSV file or FITS files.")
+
     background_tasks.add_task(
-        save_prediction_to_db, 
-        data.features, 
-        prediction_string, 
-        score
+        save_predictions,
+        [(row, classification(label), score) for row, (label, score) in zip(inputs, results)],
+    )
+    return {
+        "predictions": [
+            {
+                "kepid": kepid,
+                "prediction": label,
+                "classification": classification(label),
+                "confidence_score": confidence,
+            }
+            for kepid, (label, confidence) in zip(ids, results)
+        ],
+        # Uploads carry no ground-truth labels, so these cannot be computed.
+        "metrics": dict.fromkeys(
+            ["accuracy", "precision", "recall", "f1_score", "auc", "specificity"]
+        ),
+        # The preprocessed light curve that was scored; empty for tabular predictions.
+        "visualizations": {name: views.get(name, []) for name in ("global_view", "local_view")},
+        "is_placeholder": placeholder,
+    }
+
+
+@app.post("/api/download-csv")
+def api_download_csv(export: PredictionExport):
+    """Return the posted predictions as a CSV file."""
+    optional = [
+        name
+        for name in ("period", "t0", "duration", "score")
+        if any(name in row for row in export.predictions)
+    ]
+    out = io.StringIO()
+    writer = csv.DictWriter(
+        out,
+        fieldnames=["kepid", *optional, "prediction", "classification"],
+        extrasaction="ignore",
+    )
+    writer.writeheader()
+    writer.writerows(export.predictions)
+    return Response(
+        content=out.getvalue(),
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="predictions.csv"'},
     )
 
+
+@app.get("/api/model-info/{model_type}")
+def api_model_info(model_type: ModelType):
+    """Describe the loaded model."""
+    placeholder = is_placeholder(model)
+    n_features = getattr(model, "n_features_in_", None)
     return {
-        "prediction": prediction_string,
-        "confidence_score": score
+        "model": model_type,
+        "input_shape": None if n_features is None else [n_features],
+        "classes": ["FALSE POSITIVE", "CANDIDATE"],
+        "is_placeholder": placeholder,
+        "notes": (
+            "Placeholder model: predictions ignore the input."
+            if placeholder
+            else "Model loaded from model.pkl."
+        ),
     }
-
-
-@app.post('/predict_tf')
-async def predict_tf(data: PredictionInput, background_tasks: BackgroundTasks):
-    """Forward request to the TF model service which loads checkpoints (TF 1.x)."""
-    # model service runs on internal host 'model' on port 8500 per docker-compose
-    model_url = os.getenv('MODEL_SERVICE_URL', 'http://model:8500/predict')
-    payload = {"features": {"global_view": [data.features]}}  # adapt if using different feature keys
-    try:
-        resp = requests.post(model_url, json=payload, timeout=30)
-        resp.raise_for_status()
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Model service error: {e}")
-
-    j = resp.json()
-    score = j.get('score') if isinstance(j, dict) else None
-    pred_label = "CANDIDATE" if score and float(score) > 0.5 else "FALSE POSITIVE"
-
-    # Schedule a background save to the database (same behavior as /predict)
-    try:
-        background_tasks.add_task(save_prediction_to_db, data.features, pred_label, float(score) if score is not None else 0.0)
-    except Exception:
-        # don't fail the request if scheduling the background task fails
-        pass
-
-    return {"prediction": pred_label, "confidence_score": score}
-
-
-@app.get('/health')
-def health():
-    """Basic health endpoint. Returns ok for the app and reports DB pool status."""
-    db_status = "unavailable"
-    db_error = None
-    try:
-        if pool:
-            # Try to get a connection and run a light query
-            conn = pool.getconn()
-            try:
-                with conn.cursor() as cur:
-                    cur.execute('SELECT 1')
-                    _ = cur.fetchone()
-                db_status = "ok"
-            finally:
-                pool.putconn(conn)
-        else:
-            db_status = "unavailable"
-    except Exception as e:
-        db_status = "error"
-        db_error = str(e)
-
-    result = {"status": "ok", "db": db_status}
-    if db_error:
-        result["db_error"] = db_error
-    return result
-
-
-@app.get('/api/light-curve/{image_name}')
-def light_curve_image(image_name: str):
-        """Serve a tiny SVG placeholder for requested image names (local-view.png, global-view.png)."""
-        # Return a small SVG so the frontend can display a placeholder
-        svg = f"""
-        <svg xmlns='http://www.w3.org/2000/svg' width='800' height='400'>
-            <rect width='100%' height='100%' fill='#111' />
-            <text x='50%' y='50%' fill='#888' font-family='sans-serif' font-size='20' text-anchor='middle' dominant-baseline='middle'>
-                {image_name} - placeholder
-            </text>
-        </svg>
-        """
-        return Response(content=svg, media_type='image/svg+xml')
