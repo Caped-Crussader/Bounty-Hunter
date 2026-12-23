@@ -142,3 +142,9 @@ Bounty-Hunter/
 
 See the [backend](Bounty-Hunter/backend/README.md) and [frontend](Bounty-Hunter/frontend/README.md) READMEs
 for local development and tests, and the [deployment guide](Bounty-Hunter/docs/DEPLOYMENT.md) for running it elsewhere.
+
+## Credits
+
+The web interface is built on a mock-up contributed by
+[Pratik Bhandare](https://github.com/a-dev-enture) in
+[#1](https://github.com/Caped-Crussader/Bounty-Hunter/pull/1).
