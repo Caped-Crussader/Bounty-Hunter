@@ -158,7 +158,7 @@ def light_curves(monkeypatch, stubs):
     def read_kepler_light_curve(paths):
         assert all(Path(path).read_bytes() == b"data" for path in paths)
         read.extend(paths)
-        return [np.zeros(5)], [np.ones(5)]
+        return [np.arange(130.0, 135.0)], [np.ones(5)]
 
     preprocess = types.ModuleType("astronet.data.preprocess")
     preprocess.process_light_curve = lambda time, flux: (time[0], flux[0])
@@ -190,6 +190,31 @@ def test_client_filenames_are_never_used_as_paths(monkeypatch, light_curves, che
     target = tmp_path / "overwritten"
     assert post_fits(client, filename=str(target), **FORM).status_code == 200
     assert not target.exists()
+
+
+@pytest.mark.parametrize(
+    "times",
+    [
+        [130.0, 130.02, 130.02],
+        [1e9, 1e9 + 0.02, 130.0],
+        [130.0, 130.02, 1e9],
+        [-5.0, 130.0, 130.02],
+    ],
+    ids=["repeated", "backwards", "too late", "negative"],
+)
+def test_implausible_times_are_rejected_before_processing(monkeypatch, light_curves, checkpoint, times):
+    """AstroNet allocates memory for the whole time span, so a tiny file could exhaust the server."""
+    client = load_app(monkeypatch, USE_DUMMY_MODEL="false", MODEL_DIR=checkpoint).app.test_client()
+    kepler_io = sys.modules["light_curve"].kepler_io
+    kepler_io.read_kepler_light_curve = lambda paths: ([np.array(times)], [np.ones(3)])
+
+    def process_light_curve(time, flux):
+        raise AssertionError("processed an implausible light curve")
+
+    sys.modules["astronet.data.preprocess"].process_light_curve = process_light_curve
+    response = post_fits(client, **FORM)
+    assert response.status_code == 400
+    assert "TIME" in response.get_json()["error"]
 
 
 @pytest.mark.parametrize("form", [{}, {**FORM, "period": "0"}, {**FORM, "duration": "-1"}, {**FORM, "t0": "x"}])
