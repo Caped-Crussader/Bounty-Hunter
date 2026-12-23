@@ -20,11 +20,16 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY main.py .
 COPY exoplanet-ml/ ./exoplanet-ml/
-COPY create_placeholder.py .
-# Generate a placeholder model at build time so the image starts even if
-# a real model.pkl isn't provided in the build context. This will create
-# `model.pkl` if one does not already exist.
-RUN python create_placeholder.py || true
+# Copy model.pkl if it is in the build context. Writing it as "model.pk[l]"
+# makes it optional, so the build doesn't fail when the file is missing.
+COPY create_placeholder.py model.pk[l] ./
+# Only generate a placeholder model if no model.pkl was provided.
+RUN if [ -f model.pkl ]; then \
+        echo "Using model.pkl from the build context"; \
+    else \
+        echo "WARNING: no model.pkl found, generating a placeholder model"; \
+        python create_placeholder.py || true; \
+    fi
 
 # ENV PYTHONPATH="/app:${PYTHONPATH:-}"
 
